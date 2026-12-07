@@ -11,6 +11,14 @@ class ItineraryRequest(BaseModel):
     preferences: list[str] = Field(default_factory=list, description="偏好分类，如 history/museum")
     pace: Literal["relaxed", "normal", "packed"] = Field("normal", description="节奏")
     must_visit: list[str] = Field(default_factory=list, description="必去的景点名（可模糊）")
+    include_keywords: list[str] = Field(
+        default_factory=list,
+        description="景点名必须包含其一（OR），如 ['寺']",
+    )
+    exclude_keywords: list[str] = Field(
+        default_factory=list,
+        description="景点名命中任一即排除（AND NOT），如 ['清真','观','宫']",
+    )
 
 
 # ---------- 2. 模型原始输出（用来校验，不直接对外） ----------

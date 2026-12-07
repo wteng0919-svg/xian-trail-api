@@ -51,24 +51,37 @@ def build_itinerary(db: Session, req: ItineraryRequest) -> ItineraryResponse:
     per_day = PER_DAY_STOPS[req.pace]
     limit = min(req.days * per_day * 3, 40)
 
+    recall_kwargs = {
+        "include_keywords": req.include_keywords or None,
+        "exclude_keywords": req.exclude_keywords or None,
+    }
+
     candidates = poi_crud.recall_for_planner(
-        db, categories=req.preferences or None, limit=limit
+        db, categories=req.preferences or None, limit=limit, **recall_kwargs
     )
     if not candidates and req.preferences:
         warnings.append("偏好分类没有匹配景点，已按热度推荐")
-        candidates = poi_crud.recall_for_planner(db, limit=limit)
+        # 只放宽「分类」这一个条件；关键词过滤必须保留，
+        # 否则用户明确排除的景点（比如「不要清真寺」）会被重新放回来。
+        candidates = poi_crud.recall_for_planner(db, limit=limit, **recall_kwargs)
     if not candidates:
+        warnings.append("数据库里没有可用景点")
+        if req.include_keywords or req.exclude_keywords:
+            warnings.append("关键词过滤后没有匹配景点，建议放宽关键词")
         return ItineraryResponse(
             source="fallback", days=req.days, preferences=req.preferences,
-            itinerary=[], warnings=["数据库里没有可用景点"],
+            itinerary=[], warnings=warnings,
         )
 
     if settings.llm_enabled and not settings.force_fallback:
         try:
             raw = _call_llm(req, candidates)
             plan = _parse_plan(raw)
-            merged = _merge_plan(db, plan, warnings)
+            merged = _merge_plan(
+                db, plan, warnings, allowed_ids={r.id for r in candidates}
+            )
             if merged:
+                merged = _enforce_must_visit(db, merged, req.must_visit, warnings)
                 return ItineraryResponse(
                     source="llm", days=req.days, preferences=req.preferences,
                     summary=plan.summary, itinerary=merged, warnings=warnings,
@@ -81,7 +94,14 @@ def build_itinerary(db: Session, req: ItineraryRequest) -> ItineraryResponse:
             warnings.append(f"AI 调用失败，已降级（{type(exc).__name__}）")
             logger.warning("AI 调用失败：%s", exc)
 
-    return _fallback(db, req, candidates, warnings, per_day)
+    result = _fallback(db, req, candidates, warnings, per_day)
+    # 兜底路径也要守「必去」这条硬约束：AI 一挂，必去景点不能跟着丢。
+    # 注意这里传的是 result.warnings 而不是局部 warnings —— Pydantic 构造响应时
+    # 会把列表复制一份，往原列表 append 是写不进响应的。
+    result.itinerary = _enforce_must_visit(
+        db, result.itinerary, req.must_visit, result.warnings
+    )
+    return result
 
 
 # ---------------- 内部实现 ----------------
@@ -91,15 +111,27 @@ def _call_llm(req: ItineraryRequest, candidates) -> str:
 
     lines = [
         f"{r.id} | {r.name} | {r.category} | {r.district or '未知'} | "
-        f"评分{r.rating or '-'} | 热度{r.heat or '-'}"
+        f"{r.type_label or '-'} | 评分{r.rating or '-'} | 热度{r.heat or '-'}"
         for r in candidates
     ]
+
+    # 把「精准偏好 / 排除 / 必去」翻译成模型的硬性要求，放在候选清单前面
+    extra: list[str] = []
+    if req.include_keywords:
+        extra.append(f"名字必须包含：{'、'.join(req.include_keywords)}")
+    if req.exclude_keywords:
+        extra.append(f"名字不得包含：{'、'.join(req.exclude_keywords)}")
+    if req.must_visit:
+        extra.append(f"必须安排：{'、'.join(req.must_visit)}（少一个都算不合格）")
+    extra_block = ("\n".join(extra) + "\n") if extra else ""
+
     user = (
         f"游玩天数：{req.days} 天\n"
         f"节奏：{req.pace}（{'每天3个' if req.pace == 'relaxed' else '每天4个' if req.pace == 'normal' else '每天5个'}）\n"
         f"偏好：{'、'.join(req.preferences) if req.preferences else '不限'}\n"
-        f"必去：{'、'.join(req.must_visit) if req.must_visit else '无'}\n\n"
-        f"候选景点（格式：id | 名称 | 分类 | 区县 | 评分 | 热度）：\n"
+        f"必去：{'、'.join(req.must_visit) if req.must_visit else '无'}\n"
+        + extra_block
+        + "\n候选景点（格式：id | 名称 | 分类 | 区县 | 细分标签 | 评分 | 热度）：\n"
         + "\n".join(lines)
         + "\n\n请按系统提示的 JSON 结构输出。"
     )
@@ -127,9 +159,29 @@ def _brief(row) -> POIBrief:
     )
 
 
-def _merge_plan(db: Session, plan: LLMPlan, warnings: list[str]) -> list[ItineraryDay]:
-    """把模型给的 id 换成数据库里的真实景点。"""
+def _merge_plan(
+    db: Session,
+    plan: LLMPlan,
+    warnings: list[str],
+    allowed_ids: set[int] | None = None,
+) -> list[ItineraryDay]:
+    """把模型给的 id 换成数据库里的真实景点。
+
+    allowed_ids 是这次召回出来的候选集合。只校验 id「存在」是不够的：
+    模型完全可能挑一个库里真实、但被分类/关键词过滤掉的景点
+    （比如用户说「只看寺」，它塞一个兵马俑进来）。候选集外的 id 一律丢弃。
+    """
     wanted = {s.poi_id for d in plan.days for s in d.stops}
+
+    outside: set[int] = set()
+    if allowed_ids is not None:
+        outside = wanted - allowed_ids
+        if outside:
+            warnings.append(
+                f"模型选了候选清单外的景点 id={sorted(outside)}，已丢弃"
+            )
+        wanted -= outside
+
     rows = {r.id: r for r in poi_crud.get_pois_by_ids(db, list(wanted))}
 
     seen: set[int] = set()
@@ -137,6 +189,8 @@ def _merge_plan(db: Session, plan: LLMPlan, warnings: list[str]) -> list[Itinera
     for day in plan.days:
         items: list[ItineraryItem] = []
         for stop in day.stops:
+            if stop.poi_id in outside:      # 上面已经统一提示过，这里静静跳过
+                continue
             row = rows.get(stop.poi_id)
             if row is None:
                 warnings.append(f"模型编造了不存在的景点 id={stop.poi_id}，已丢弃")
@@ -191,3 +245,78 @@ def _fallback(db, req, candidates, warnings, per_day) -> ItineraryResponse:
         source="fallback", days=req.days, preferences=req.preferences,
         summary=None, itinerary=out, warnings=warnings,
     )
+
+
+def _enforce_must_visit(
+    db: Session,
+    days: list[ItineraryDay],
+    must_visit: list[str],
+    warnings: list[str],
+) -> list[ItineraryDay]:
+    """「必去」是硬约束：模型没排的，这里补进第一天。
+
+    匹配分两步：
+    1. 先看已经排进去的景点名，做包含匹配（"大雁塔" 能命中 "大雁塔·大慈恩寺"）；
+    2. 没排上的回库找，每个名字只补一个最像的（精确 > 前缀 > 包含，同级比热度），
+       而不是把库里所有名字含该词的点位全塞进去。
+    """
+    if not must_visit or not days:
+        return days
+
+    planned_names = [item.poi.name for day in days for item in day.items]
+    missing = [
+        name
+        for name in must_visit
+        if not any(name in planned_name for planned_name in planned_names)
+    ]
+    if not missing:
+        return days
+
+    rows = poi_crud.find_by_names(db, missing)
+    if not rows:
+        warnings.append(f"必去景点没在库里找到：{'、'.join(missing)}")
+        return days
+
+    existing_ids = {item.poi.id for day in days for item in day.items}
+    first = days[0]
+
+    for name in missing:
+        best = _best_match(rows, name)
+        if best is None:
+            warnings.append(f"必去景点「{name}」在库里没有匹配，已跳过")
+            continue
+        if best.id in existing_ids:
+            warnings.append(f"必去景点「{name}」已按其它名字排在行程里，不重复添加")
+            continue
+
+        first.items.append(
+            ItineraryItem(
+                order=len(first.items) + 1,
+                start_time=None,
+                duration_min=120,
+                reason="你指定的必去景点",
+                poi=_brief(best),
+            )
+        )
+        existing_ids.add(best.id)
+        warnings.append(f"「{best.name}」模型没排，已强制加入第一天")
+
+    return days
+
+
+def _best_match(rows, name: str):
+    """在候选行里挑一个最像的：精确 > 前缀 > 包含，同级别比热度。"""
+    matched = [r for r in rows if name in (r.name or "")]
+    if not matched:
+        return None
+
+    def rank(row) -> tuple[int, int]:
+        if row.name == name:
+            level = 0
+        elif row.name.startswith(name):
+            level = 1
+        else:
+            level = 2
+        return (level, -(row.heat or 0))
+
+    return min(matched, key=rank)

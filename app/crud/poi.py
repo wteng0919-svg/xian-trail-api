@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.poi import POI
@@ -33,6 +33,7 @@ _PLANNER_COLUMNS = (
     POI.district,
     POI.rating,
     POI.heat,
+    POI.type_label,
     func.ST_X(POI.geom).label("lng"),
     func.ST_Y(POI.geom).label("lat"),
 )
@@ -86,12 +87,47 @@ def recall_for_planner(
     *,
     categories: list[str] | None = None,
     limit: int = 40,
+    include_keywords: list[str] | None = None,
+    exclude_keywords: list[str] | None = None,
 ):
-    """召回候选景点：按热度取前 N，可按分类过滤。"""
+    """召回候选景点：按热度取前 N，可按分类 + 名称关键词过滤。
+
+    include_keywords 之间是「或」（寺 OR 禅），exclude_keywords 之间是「且非」
+    （不含清真、且不含观、且不含宫）。两种过滤都在 SQL 里做，不把整表拉回内存。
+    """
     stmt = select(*_PLANNER_COLUMNS)
+
     if categories:
         stmt = stmt.where(POI.category.in_(categories))
+
+    # 多个 include 是「或」：寺 OR 禅 OR 庵
+    if include_keywords:
+        stmt = stmt.where(
+            or_(*[POI.name.ilike(f"%{kw}%") for kw in include_keywords])
+        )
+
+    # 多个 exclude 是「且非」：不含清真，且不含观，且不含宫
+    for kw in exclude_keywords or []:
+        stmt = stmt.where(POI.name.not_ilike(f"%{kw}%"))
+
     stmt = stmt.order_by(POI.heat.desc().nulls_last(), POI.id).limit(limit)
+    return db.execute(stmt).all()
+
+
+def find_by_names(db: Session, names: list[str], limit: int = 200):
+    """按名字模糊找景点，用于「必去」的兜底补位。
+
+    一次把所有候选捞回来，由调用方按「精确 > 前缀 > 包含，再按热度」挑，
+    避免为每个名字单独发一条 SQL。
+    """
+    if not names:
+        return []
+    stmt = (
+        select(*_PLANNER_COLUMNS)
+        .where(or_(*[POI.name.ilike(f"%{name}%") for name in names]))
+        .order_by(POI.heat.desc().nulls_last(), POI.id)
+        .limit(limit)
+    )
     return db.execute(stmt).all()
 
 

@@ -36,12 +36,16 @@ FastAPI + SQLAlchemy 2.0 + GeoAlchemy2 + PostGIS 3.5 + DeepSeek
 | POI 详情 | 按数据库主键或高德 `source_id` 查单条 |
 | 筛选项字典 | 一次拿到"有哪些分类/区县、各多少个"，前端下拉框不用写死 |
 | 行程生成 | 按天数 / 偏好 / 节奏 / 必去景点生成行程，**模型优先，失败自动降级** |
+| 精准偏好 | `include_keywords` / `exclude_keywords`：只要"寺"、不要"清真/观/宫"，在 SQL 层过滤 |
+| 行程分享 | `POST /api/v1/trips` 存一份快照拿短码，`GET /api/v1/trips/{code}` 原样取回 |
 | 健康检查 | `/health` 会真的探一次库，可直接给容器探针用 |
 | 自带文档 | `/docs`（Swagger UI）、`/redoc`，跟代码同步，不用手写 |
 
 几个刻意加的保护：
 
 - 模型返回的 `poi_id` 一律回库校验，编造的 id 会被丢弃并写进 `warnings`；
+- **候选集外**的 id 也会丢弃 —— 用户说"只看寺"，模型塞个兵马俑进来是不行的；
+- 模型没排「必去」景点时，服务端会强制补进第一天（AI 挂了走兜底也一样补）；
 - 同一景点被重复安排会自动去重；
 - 没配 `DEEPSEEK_API_KEY` 时不会报错，直接走规则兜底，接口照样 200。
 
@@ -56,7 +60,7 @@ FastAPI + SQLAlchemy 2.0 + GeoAlchemy2 + PostGIS 3.5 + DeepSeek
 | 空间 | GeoAlchemy2 + PostGIS 3.5 | `ST_AsGeoJSON` / `ST_X` / `ST_Y` 直接在库里算 |
 | DB | PostgreSQL 17 | schema 分层：贴源层 `xian_pois_data` → 服务层 `pois` |
 | 模型 | DeepSeek Chat | OpenAI 兼容协议，`response_format=json_object` |
-| 测试 | pytest | 13 条冒烟测试，不到 1 秒 |
+| 测试 | pytest | 21 条冒烟测试，不到 1 秒 |
 
 ---
 
@@ -68,6 +72,7 @@ FastAPI + SQLAlchemy 2.0 + GeoAlchemy2 + PostGIS 3.5 + DeepSeek
 |----|------|------|
 | `clean.xian_pois_data` | 贴源层 | QGIS 从 CSV 导入的原样快照，**只增不改**，不直接对外服务 |
 | `clean.pois` | 服务层 | 规范化后的主表，接口只读这张 |
+| `clean.trips` | 分享快照 | 一行 = 一条分享链接：`code` 短码 + `payload` (JSONB)，只写不分析 |
 
 `clean.pois` 关键字段：
 
@@ -190,6 +195,8 @@ Base URL：`/api/v1`。完整交互式文档见 `/docs`。
 | GET | `/api/v1/meta/categories` | 分类及数量 |
 | GET | `/api/v1/meta/districts` | 区县及数量 |
 | POST | `/api/v1/itinerary` | 生成行程 |
+| POST | `/api/v1/trips` | 保存行程快照，返回短码 |
+| GET | `/api/v1/trips/{code}` | 按短码取回行程 |
 
 ### `GET /api/v1/pois`
 
@@ -251,12 +258,22 @@ curl -s "http://127.0.0.1:8000/api/v1/pois?category=history&limit=2" | python -m
 | `days` | int | 必填 | 1–7 |
 | `preferences` | str[] | `[]` | 偏好分类，空 = 不限 |
 | `pace` | enum | `normal` | `relaxed`(3个/天) / `normal`(4) / `packed`(5) |
-| `must_visit` | str[] | `[]` | 必去景点名，可模糊 |
+| `must_visit` | str[] | `[]` | 必去景点名，可模糊；模型没排会由服务端补进第一天 |
+| `include_keywords` | str[] | `[]` | 景点名必须包含其一（OR），如 `["寺"]` |
+| `exclude_keywords` | str[] | `[]` | 景点名命中任一即排除（AND NOT），如 `["清真","观","宫"]` |
 
 ```bash
+# 普通请求
 curl -s -X POST "http://127.0.0.1:8000/api/v1/itinerary" \
   -H "Content-Type: application/json" \
   -d '{"days":1,"preferences":["history","museum"],"pace":"normal"}'
+
+# 精准偏好：只要佛寺，不要清真寺 / 道观 / 宫殿
+curl -s -X POST "http://127.0.0.1:8000/api/v1/itinerary" \
+  -H "Content-Type: application/json" \
+  -d '{"days":1,"preferences":["religion"],
+       "include_keywords":["寺"],
+       "exclude_keywords":["清真","观","宫","教堂"]}'
 ```
 
 ```json
@@ -287,8 +304,31 @@ curl -s -X POST "http://127.0.0.1:8000/api/v1/itinerary" \
 响应字段说明：
 
 - `source`：`llm` = 模型生成；`fallback` = 规则算法（模型不可用/输出不合法）；
-- `warnings`：降级原因、被丢弃的编造 id、被去重的重复景点，都写在这里，前端可以按需提示；
+- `warnings`：降级原因、被丢弃的编造 id、候选集外的 id、被去重的重复景点、必去补位，都写在这里，前端可以按需提示；
 - `poi` 里的坐标来自数据库，**不是模型给的**，模型只负责挑 id 和排序。
+
+### `POST /api/v1/trips` / `GET /api/v1/trips/{code}`
+
+分享行程：前端把整份行程 JSON 存成快照，拿一个短码拼链接，别人打开链接按码取回。
+
+```bash
+# 保存（请求体固定是 {"payload": {...}}）
+curl -s -X POST "http://127.0.0.1:8000/api/v1/trips" \
+  -H "Content-Type: application/json" \
+  -d '{"payload":{"days":1,"itinerary":[]}}'
+# → {"code":"g9d9dqg5","url_path":"/?trip_id=g9d9dqg5"}
+
+# 取回
+curl -s "http://127.0.0.1:8000/api/v1/trips/g9d9dqg5"
+# → {"code":"g9d9dqg5","payload":{...},"created_at":"2026-12-07T14:33:26.501832Z"}
+```
+
+约定：
+
+- 单份 payload 上限 **200 KB**，超出返回 `413`；
+- 短码 8 位，字母表去掉了容易看错的 `0/o/1/l`，手抄不会错；
+- 短码不存在返回 `404`（目前也没有过期时间，见后续计划）；
+- `url_path` 是相对路径，前端拼上自己 origin 就能直接分享。
 
 ---
 
@@ -300,13 +340,14 @@ pytest                                # 或 python -m pytest
 ```
 
 ```
-13 passed, 1 warning in 0.72s
+21 passed, 1 warning in 0.81s
 ```
 
-测试覆盖：应用能 import、`/` 跳转、健康检查、列表结构、分类/关键词筛选、`limit` 边界、详情 404、按 `source_id` 查详情、字典总数与库一致、行程兜底、行程参数校验。
+测试覆盖：应用能 import、`/` 跳转、健康检查、列表结构、分类/关键词筛选、`limit` 边界、详情 404、按 `source_id` 查详情、字典总数与库一致、行程兜底、行程参数校验、行程分享（建/取/404/超大 payload）、`include_keywords` + `exclude_keywords` 生效、分类召不到时关键词不丢、关键词为空、必去硬约束。
 
 > 这是**集成测试**，不是纯单元测试：需要可用的 `.env` 和 PostgreSQL，库连不上会直接失败。
 > 测试里用 `FORCE_FALLBACK=true` 强制走兜底，所以不会消耗 token。
+> 分享相关的测试会写库，但每个用例结束都会把建的行删掉。
 
 ---
 
@@ -320,14 +361,19 @@ xian-trail-api/
 │   │   ├── __init__.py         # 路由汇总，加模块只改这里
 │   │   ├── pois.py             # 景点接口
 │   │   ├── meta.py             # 分类/区县字典
-│   │   └── itinerary.py        # 行程接口
+│   │   ├── itinerary.py        # 行程接口
+│   │   └── trips.py            # 行程分享接口
 │   ├── core/
 │   │   ├── config.py           # 全项目唯一读 .env 的地方
 │   │   └── database.py         # engine / SessionLocal / Base / get_db
-│   ├── models/poi.py           # ORM 模型（表结构）
+│   ├── models/                 # ORM 模型（表结构）
+│   │   ├── poi.py
+│   │   └── trip.py             # clean.trips：分享快照（payload 存 JSONB）
 │   ├── schemas/                # 接口契约（不是表结构）
-│   │   ├── poi.py  meta.py  itinerary.py
-│   ├── crud/poi.py             # 数据访问层，只管 SQL
+│   │   ├── poi.py  meta.py  itinerary.py  trip.py
+│   ├── crud/                   # 数据访问层，只管 SQL
+│   │   ├── poi.py
+│   │   └── trip.py             # 短码生成（撞码重试）+ 按码取
 │   └── services/
 │       ├── llm.py              # 大模型协议层，不懂业务
 │       └── planner.py          # 行程编排：召回→提示词→解析→回查→兜底
@@ -380,6 +426,20 @@ xian-trail-api/
 
 `POI.geom` 是 `WKBElement`，直接序列化又慢又丑；在库里用 `ST_AsGeoJSON(geom, 6)` 算好再传，前端拿到就是 GeoJSON，少一次转换。
 
+**为什么分享表存 JSONB，不拆成 trip + trip_item？**
+
+分享是"一次生成、只读回放"：存一份 JSON、按短码取回就够。拆表只有在要按景点做统计/排行时才划算，那时候已经有数据可以回填，再迁不迟。提前拆是典型的过度设计。
+
+**「必去」和「关键词」为什么服务端还要自己兜一层？**
+
+提示词只是建议，模型不一定听：实测让它"只看寺"，它照样塞了个兵马俑进来。所以三道保险都在服务端：
+
+1. 召回阶段在 SQL 里过滤（`category` + `include` / `exclude` 关键词）；
+2. `_merge_plan` 校验 id **在候选集内**，集外的一律丢弃并写 `warnings`；
+3. `_enforce_must_visit` 补必去景点 —— AI 挂了走兜底路径也照样补。
+
+前端拿到 `warnings` 就能解释"为什么少了几个点"，不用猜。
+
 ---
 
 ## 常见问题
@@ -412,14 +472,21 @@ psql "postgresql://gis:密码@127.0.0.1:5432/gisdb" -c "select postgis_version()
 
 看 `warnings`：`未配置 DEEPSEEK_API_KEY` → 没配 key；`鉴权/余额问题` → key 或余额；`被限流 429` → 稍后重试；`模型输出解析失败` → 模型没按要求吐 JSON（可以降低 `temperature` 或加强提示词）。
 
+**`/api/v1/trips` 报 500，日志里是 `relation "clean.trips" does not exist`**
+
+新加的分享表还没建。跑一次 `python -m scripts.init_db` 即可（`create_all` 只补缺失的表，不动已有数据）。
+
 ---
 
 ## 已知限制与后续计划
 
 - [ ] CORS 白名单改为从 `.env` 读取，避免前端换端口就要改代码
 - [ ] `/api/v1/pois` 默认 `limit=500` 偏大，且带完整 `description`，地图首屏偏慢；计划降到 200 并支持字段裁剪
-- [ ] `must_visit` 目前只写进提示词，没有硬约束（模型可能不安排）
-- [ ] 行程没有考虑景点开放时间、闭馆日、门票
+- [ ] 分享链接没有过期时间 / 清理任务，`clean.trips` 会一直长
+- [ ] 分享接口没有限流，理论上可以被刷出大量行（线上建议加 IP 级限流）
+- [ ] 200 KB 的 payload 是在请求体解析完之后才校验的，超大请求体会先占用内存
+- [ ] 行程没有考虑景点开放时间、闭馆日、门票（比如小雁塔周二闭馆）
+- [ ] 「必去」与「排除关键词」冲突时，目前以必去为准，没有提示
 - [ ] 依赖版本用 `>=`，建议补 `requirements.lock`
 - [ ] 没有 CI（GitHub Actions 跑 `ruff` + `pytest` 很便宜）
 - [ ] 数据更新还靠手动跑 `scripts/`，没有调度

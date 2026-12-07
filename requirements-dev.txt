@@ -1,0 +1,4 @@
+# 开发/测试用的额外依赖（生产跑服务只需要 requirements.txt）
+-r requirements.txt
+
+pytest>=8.0

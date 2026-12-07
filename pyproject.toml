@@ -1,0 +1,20 @@
+# 这个文件主要放"工具配置"，不是打包配置。
+# 依赖仍以 requirements.txt 为准，避免两边版本漂移。
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 让 `pytest` 直接跑也能 import 到 app 包（否则会 ModuleNotFoundError: No module named 'app'）
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "scripts/__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"

@@ -1,0 +1,11 @@
+# 用 conda 重建 Python 环境（本机一直在用，写进文件里就不用凭记忆了）
+#   conda env create -f environment.yml
+#   conda activate fastapi-env
+name: fastapi-env
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r requirements.txt

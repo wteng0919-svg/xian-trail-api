@@ -234,3 +234,63 @@ def test_itinerary_must_visit_enforced() -> None:
     names = [i["poi"]["name"] for d in body["itinerary"] for i in d["items"]]
     assert any("大雁塔" in n for n in names)
     assert any("不存在的地方XYZ" in w for w in body["warnings"])
+
+
+# ---------------- 空间重排（/itinerary/replan） ----------------
+
+def _first_poi_ids(n: int) -> list[int]:
+    features = client.get("/api/v1/pois", params={"limit": n}).json()["features"]
+    return [f["properties"]["id"] for f in features]
+
+
+def test_replan_keeps_every_poi() -> None:
+    ids = _first_poi_ids(6)
+    r = client.post("/api/v1/itinerary/replan", json={"poi_ids": ids, "days": 2})
+    assert r.status_code == 200
+
+    body = r.json()
+    assert body["source"] == "replan"
+    assert body["days"] == 2
+
+    planned = [i["poi"]["id"] for d in body["itinerary"] for i in d["items"]]
+    assert sorted(planned) == sorted(ids)          # 一个不多、一个不少
+
+
+def test_replan_sets_increasing_times() -> None:
+    ids = _first_poi_ids(5)
+    body = client.post(
+        "/api/v1/itinerary/replan", json={"poi_ids": ids, "days": 1}
+    ).json()
+
+    items = body["itinerary"][0]["items"]
+    assert len(items) == 5
+    times = [i["start_time"] for i in items]
+    assert times == sorted(times)                  # 同一天时间必须递增
+    assert all(i["duration_min"] >= 30 for i in items)
+
+
+def test_replan_is_deterministic() -> None:
+    """同样的输入必须永远得到同样的路线——否则分享出去的行程会变。"""
+    ids = _first_poi_ids(7)
+    payload = {"poi_ids": ids, "days": 2}
+
+    a = client.post("/api/v1/itinerary/replan", json=payload).json()
+    b = client.post("/api/v1/itinerary/replan", json=payload).json()
+    assert a["itinerary"] == b["itinerary"]
+
+
+def test_replan_unknown_ids() -> None:
+    r = client.post("/api/v1/itinerary/replan", json={"poi_ids": [999999], "days": 1})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["itinerary"] == []
+    assert body["warnings"]
+
+
+def test_replan_validation() -> None:
+    assert client.post(
+        "/api/v1/itinerary/replan", json={"poi_ids": [], "days": 1}
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/itinerary/replan", json={"poi_ids": [1], "days": 99}
+    ).status_code == 422

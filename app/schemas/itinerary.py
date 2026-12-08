@@ -1,4 +1,8 @@
-"""行程接口的契约。分三组：用户请求 / 模型原始输出 / 最终响应。"""
+"""行程接口的契约。分两组：用户请求 / 最终响应。
+
+模型内部用的结构（挑点结果）放在 app/services/planner.py，
+因为那是"实现细节"，不对外，也不该被别的模块引用。
+"""
 
 from typing import Literal
 
@@ -21,26 +25,19 @@ class ItineraryRequest(BaseModel):
     )
 
 
-# ---------- 2. 模型原始输出（用来校验，不直接对外） ----------
-class LLMStop(BaseModel):
-    poi_id: int
-    start_time: str | None = None
-    duration_min: int | None = Field(default=None, ge=30, le=480)
-    reason: str | None = None
+class ReplanRequest(BaseModel):
+    """「就这几处，帮我排顺一点」：只给景点，不给偏好。"""
+
+    poi_ids: list[int] = Field(
+        min_length=1, max_length=50, description="要重排的景点 id（一般直接取当前行程里的）"
+    )
+    days: int = Field(ge=1, le=7, description="分成几天")
+    pace: Literal["relaxed", "normal", "packed"] = Field(
+        "normal", description="节奏，用来提示「每天塞了多少个」"
+    )
 
 
-class LLMDay(BaseModel):
-    day: int
-    title: str | None = None
-    stops: list[LLMStop] = Field(default_factory=list)
-
-
-class LLMPlan(BaseModel):
-    summary: str | None = None
-    days: list[LLMDay] = Field(default_factory=list)
-
-
-# ---------- 3. 最终响应 ----------
+# ---------- 2. 最终响应 ----------
 class POIBrief(BaseModel):
     """给前端画图用的最小景点信息，坐标来自数据库，不是模型。"""
 
@@ -70,7 +67,9 @@ class ItineraryDay(BaseModel):
 
 
 class ItineraryResponse(BaseModel):
-    source: Literal["llm", "fallback"] = Field(description="行程来源：模型生成 / 规则兜底")
+    source: Literal["llm", "fallback", "replan"] = Field(
+        description="行程来源：模型挑点 / 规则兜底 / 纯几何重排"
+    )
     days: int
     preferences: list[str]
     summary: str | None = None

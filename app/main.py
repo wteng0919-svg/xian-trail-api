@@ -16,10 +16,10 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 
 app = FastAPI(
     title="寻迹长安 API",
-    version="0.3.0",
+    version="0.4.0",
     description=(
         "西安景点后端。数据来自 PostGIS `clean.pois`，坐标系 EPSG:4326。"
-        "支持 POI 查询、AI 行程生成与行程分享。"
+        "支持 POI 查询、AI 挑点 + 几何排序的行程生成、空间重排与行程分享。"
     ),
 )
 
